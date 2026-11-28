@@ -175,12 +175,29 @@ let weeztixTicketNameById = {};  // {guid: name}
 let weeztixTicketPriceById = {}; // {guid: price_eur}
 let weeztixTicketSoldOutById = {}; // {guid: true} when Weeztix flags the ticket as sold out
 
-// Detect an explicit sold-out flag on a Weeztix ticket object (field names vary by tenant/API version).
+// Status fields a Weeztix ticket object may carry. The dashboard's manual ticket status
+// ("Sold out", "Coming soon", ...) is exposed as status_overrule; the others are fallbacks.
+const TICKET_STATUS_FIELDS = ['status_overrule', 'statusOverrule', 'status', 'state', 'availability'];
+
+function ticketStatusSummary(t) {
+  if (!t || typeof t !== 'object') return '';
+  return TICKET_STATUS_FIELDS
+    .filter(f => t[f] != null && t[f] !== '')
+    .map(f => `${f}=${typeof t[f] === 'object' ? JSON.stringify(t[f]) : t[f]}`)
+    .join(', ');
+}
+
+// Sold out is driven by the ticket's status as set in Weeztix, never by remaining stock:
+// some waves are set to sold out for marketing while tickets are still left.
 function isSoldOutFlag(t) {
   if (!t || typeof t !== 'object') return false;
   if (t.sold_out === true || t.soldOut === true || t.is_sold_out === true || t.isSoldOut === true) return true;
-  const st = String(t.status || t.state || t.availability || '').toLowerCase().replace(/[\s-]/g, '_');
-  return st === 'sold_out' || st === 'soldout';
+  return TICKET_STATUS_FIELDS.some(f => {
+    const v = t[f];
+    if (v == null || typeof v === 'object') return false;
+    const st = String(v).toLowerCase().replace(/[\s-]/g, '_');
+    return st === 'sold_out' || st === 'soldout';
+  });
 }
 
 function ticketLabel(id) {
@@ -1021,7 +1038,8 @@ async function handleTicketRaw(chatId) {
         const lines = arr.map(t => {
           const id = extractTicketId(t);
           const price = typeof t.min_price === 'number' ? `€${(t.min_price / 100).toFixed(2)}` : 'n/d';
-          return `• ${t.name || '?'} | ${id || '?'} | stock=${t.available_stock ?? 'n/d'} | price=${price}`;
+          const status = ticketStatusSummary(t) || 'status=n/d';
+          return `• ${t.name || '?'} | ${id || '?'} | stock=${t.available_stock ?? 'n/d'} | price=${price} | ${status}`;
         }).join('\n');
         await tgSend(chatId, `🧾 TICKET LIST – ${label} (${arr.length} types)\n\n${lines}`);
       } else {
@@ -1549,7 +1567,7 @@ app.post('/webhook', (req, res) => {
           const priceStr = typeof price === 'number' ? ` | €${price.toFixed(2)}/cad` : '';
           if (typeof cap === 'number' && cap > 0) {
             const remaining = Math.max(0, cap - sold);
-            const soldOut = remaining === 0 || flaggedSoldOut(label);
+            const soldOut = flaggedSoldOut(label);
             return `${soldOut ? '🟥 SOLD OUT · ' : '• '}${label}${priceStr}: sold=${sold} | remaining=${remaining}/${cap}`;
           }
           const soldOut = flaggedSoldOut(label);
