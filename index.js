@@ -173,6 +173,15 @@ const PRICE_MAP = {
 // Auto-discovered from /event/{guid}/ticket response
 let weeztixTicketNameById = {};  // {guid: name}
 let weeztixTicketPriceById = {}; // {guid: price_eur}
+let weeztixTicketSoldOutById = {}; // {guid: true} when Weeztix flags the ticket as sold out
+
+// Detect an explicit sold-out flag on a Weeztix ticket object (field names vary by tenant/API version).
+function isSoldOutFlag(t) {
+  if (!t || typeof t !== 'object') return false;
+  if (t.sold_out === true || t.soldOut === true || t.is_sold_out === true || t.isSoldOut === true) return true;
+  const st = String(t.status || t.state || t.availability || '').toLowerCase().replace(/[\s-]/g, '_');
+  return st === 'sold_out' || st === 'soldout';
+}
 
 function ticketLabel(id) {
   return weeztixTicketNameById[id] || TICKET_MAP[id] || id;
@@ -754,6 +763,7 @@ async function fetchCapacitiesFromApi() {
   const combinedMetaMap = {};
   const combinedNameById = {};
   const combinedPriceById = {};
+  const combinedSoldOutById = {};
 
   for (const guid of eventGuids) {
     const pathsToTry = [
@@ -787,6 +797,7 @@ async function fetchCapacitiesFromApi() {
           const tName = t.name || t.title || t.label;
           if (tName) combinedNameById[String(id)] = tName;
           if (typeof t.min_price === 'number') combinedPriceById[String(id)] = t.min_price / 100;
+          if (isSoldOutFlag(t)) combinedSoldOutById[String(id)] = true;
 
           const { cap, meta } = extractCapacityDeep(t, soldById);
           if (cap != null) {
@@ -808,10 +819,11 @@ async function fetchCapacitiesFromApi() {
     weeztixCapMetaByTicketId = combinedMetaMap;
     Object.assign(weeztixTicketNameById, combinedNameById);
     Object.assign(weeztixTicketPriceById, combinedPriceById);
+    weeztixTicketSoldOutById = combinedSoldOutById;
     weeztixCapLastOkAt = new Date().toISOString();
     weeztixCapLastError = null;
 
-    await redisSet('weeztix_ticket_capacities', JSON.stringify({ ts: weeztixCapLastOkAt, map: combinedMap, metaMap: combinedMetaMap, nameById: combinedNameById, priceById: combinedPriceById }));
+    await redisSet('weeztix_ticket_capacities', JSON.stringify({ ts: weeztixCapLastOkAt, map: combinedMap, metaMap: combinedMetaMap, nameById: combinedNameById, priceById: combinedPriceById, soldOutById: combinedSoldOutById }));
     return;
   }
 
@@ -832,6 +844,7 @@ async function ensureCapacitiesFresh() {
           weeztixCapMetaByTicketId = obj.metaMap || {};
           if (obj.nameById) Object.assign(weeztixTicketNameById, obj.nameById);
           if (obj.priceById) Object.assign(weeztixTicketPriceById, obj.priceById);
+          weeztixTicketSoldOutById = obj.soldOutById || {};
           weeztixCapLastOkAt = obj.ts || new Date().toISOString();
           weeztixCapLastError = null;
           return;
@@ -1519,6 +1532,14 @@ app.post('/webhook', (req, res) => {
           }
         }
 
+        // Labels whose every ticket type is flagged sold out by Weeztix
+        const flagIdsByLabel = {};
+        for (const id of new Set([...weeztixTicketStats.map(t => t.id), ...Object.keys(weeztixCapByTicketId || {})])) {
+          const label = ticketLabel(id);
+          (flagIdsByLabel[label] || (flagIdsByLabel[label] = [])).push(!!weeztixTicketSoldOutById[id]);
+        }
+        const flaggedSoldOut = (label) => (flagIdsByLabel[label] || []).length > 0 && flagIdsByLabel[label].every(Boolean);
+
         const allLabelSet = new Set([...Object.keys(soldByLabel), ...Object.keys(capByLabel)]);
         const labels = [...allLabelSet].sort((a, b) => a.localeCompare(b, 'it'));
         const lines = labels.map(label => {
@@ -1528,10 +1549,12 @@ app.post('/webhook', (req, res) => {
           const priceStr = typeof price === 'number' ? ` | €${price.toFixed(2)}/cad` : '';
           if (typeof cap === 'number' && cap > 0) {
             const remaining = Math.max(0, cap - sold);
-            return `• ${label}${priceStr}: sold=${sold} | remaining=${remaining}/${cap}`;
+            const soldOut = remaining === 0 || flaggedSoldOut(label);
+            return `${soldOut ? '🟥 SOLD OUT · ' : '• '}${label}${priceStr}: sold=${sold} | remaining=${remaining}/${cap}`;
           }
-          return `• ${label}${priceStr}: sold=${sold} | remaining=n/d`;
-        }).join('\n');
+          const soldOut = flaggedSoldOut(label);
+          return `${soldOut ? '🟥 SOLD OUT · ' : '• '}${label}${priceStr}: sold=${sold} | remaining=n/d`;
+        }).join('\n\n');
 
         let revenue = 0;
         for (const t of weeztixTicketStats) {
