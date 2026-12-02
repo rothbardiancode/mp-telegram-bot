@@ -758,6 +758,56 @@ if (pl.includes('available_stock')) {
   return { cap, meta: { fieldPath: best.path, rawValue: best.value, derived } };
 }
 
+// Tries several Weeztix endpoints for an event's ticket list and returns the first non-empty one.
+// /event/{guid}/ticket can 404 (wrong/recreated event GUID, or the ?as= scope hides it), so we also
+// try without ?as= and the company-wide /ticket listing filtered by event.
+function ticketBelongsToEvent(t, guid) {
+  const ev = t?.event_id ?? t?.event_guid ?? t?.eventGuid ?? t?.event?.guid ?? t?.event?.id
+    ?? (Array.isArray(t?.events) ? t.events.map(e => e?.guid || e?.id || e) : undefined);
+  if (ev == null) return null; // unknown: no event field on the ticket
+  return Array.isArray(ev) ? ev.includes(guid) : String(ev) === guid;
+}
+
+async function fetchEventTickets(guid, debug = []) {
+  const qs = qsForDashboard();
+  const sep = qs ? '&' : '?';
+  const attempts = [
+    { path: `/event/${guid}/ticket${qs}` },
+    { path: `/event/${guid}/tickets${qs}` },
+    ...(qs ? [{ path: `/event/${guid}/ticket` }] : []),
+    { path: `/ticket${qs}${sep}event=${guid}`, filter: true },
+    { path: `/ticket${qs}`, filter: true },
+  ];
+
+  for (const { path, filter } of attempts) {
+    try {
+      const r = await withRetry(
+        () => weeztixGet(path, { timeout: 20000, companyScoped: true }),
+        { retries: 1, initialDelayMs: 500 }
+      );
+      const data = r.data;
+      let arr = extractTicketArray(data);
+      const total = arr ? arr.length : 0;
+      if (arr && filter) {
+        const matched = arr.filter(t => ticketBelongsToEvent(t, guid) === true);
+        const unknown = arr.every(t => ticketBelongsToEvent(t, guid) === null);
+        // If tickets carry no event field we can't filter; keep only those already known for this event.
+        arr = matched.length ? matched
+          : unknown ? arr.filter(t => TICKET_MAP[extractTicketId(t)] || weeztixTicketNameById[extractTicketId(t)])
+          : [];
+      }
+      debug.push({
+        path, ok: true, status: r.status, items: total, kept: arr ? arr.length : 0,
+        topKeys: data && typeof data === 'object' && !Array.isArray(data) ? Object.keys(data).slice(0, 12) : null
+      });
+      if (arr && arr.length) return { arr, path };
+    } catch (e) {
+      debug.push({ path, ok: false, status: e?.response?.status, msg: e?.message });
+    }
+  }
+  return { arr: null, path: null };
+}
+
 async function fetchCapacitiesFromApi() {
   weeztixCapDebug = [];
   weeztixCapLastError = null;
@@ -771,9 +821,6 @@ async function fetchCapacitiesFromApi() {
   const soldById = {};
   for (const t of weeztixTicketStats) soldById[t.id] = Number(t.sold || 0);
 
-  const qs = qsForDashboard();
-  const join = qs ? '&' : '?';
-
   const eventGuids = [WEEZTIX_EVENT_GUID];
 
   const combinedMap = {};
@@ -783,50 +830,22 @@ async function fetchCapacitiesFromApi() {
   const combinedSoldOutById = {};
 
   for (const guid of eventGuids) {
-    const pathsToTry = [
-      `/event/${guid}/ticket${qs}`,
-      `/event/${guid}/tickets${qs}`,
-    ];
+    const { arr } = await fetchEventTickets(guid, weeztixCapDebug);
+    if (!arr) continue;
 
-    for (const path of pathsToTry) {
-      try {
-        const r = await withRetry(
-          () => weeztixGet(path, { timeout: 20000, companyScoped: true }),
-          { retries: 1, initialDelayMs: 500 }
-        );
+    for (const t of arr) {
+      const id = extractTicketId(t);
+      if (!id) continue;
 
-        const data = r.data;
-        const arr = extractTicketArray(data);
+      const tName = t.name || t.title || t.label;
+      if (tName) combinedNameById[String(id)] = tName;
+      if (typeof t.min_price === 'number') combinedPriceById[String(id)] = t.min_price / 100;
+      if (isSoldOutFlag(t)) combinedSoldOutById[String(id)] = true;
 
-        weeztixCapDebug.push({
-          path,
-          ok: true,
-          hasArray: !!arr,
-          topKeys: data && typeof data === 'object' ? Object.keys(data).slice(0, 12) : null
-        });
-
-        if (!arr || !arr.length) continue;
-
-        for (const t of arr) {
-          const id = extractTicketId(t);
-          if (!id) continue;
-
-          const tName = t.name || t.title || t.label;
-          if (tName) combinedNameById[String(id)] = tName;
-          if (typeof t.min_price === 'number') combinedPriceById[String(id)] = t.min_price / 100;
-          if (isSoldOutFlag(t)) combinedSoldOutById[String(id)] = true;
-
-          const { cap, meta } = extractCapacityDeep(t, soldById);
-          if (cap != null) {
-            combinedMap[String(id)] = cap;
-            if (meta) combinedMetaMap[String(id)] = meta;
-          }
-        }
-
-        // Got data for this event; skip the fallback path for this guid
-        break;
-      } catch (e) {
-        weeztixCapDebug.push({ path, ok: false, status: e?.response?.status, msg: e?.message });
+      const { cap, meta } = extractCapacityDeep(t, soldById);
+      if (cap != null) {
+        combinedMap[String(id)] = cap;
+        if (meta) combinedMetaMap[String(id)] = meta;
       }
     }
   }
@@ -844,7 +863,10 @@ async function fetchCapacitiesFromApi() {
     return;
   }
 
-  weeztixCapLastError = 'Could not auto-detect ticket capacities from API (endpoint/fields differ). Use /ticket_raw + /capacities_debug.';
+  const all404 = weeztixCapDebug.length && weeztixCapDebug.every(d => !d.ok && d.status === 404);
+  weeztixCapLastError = all404
+    ? `Tutti gli endpoint ticket rispondono 404: l'evento ${WEEZTIX_EVENT_GUID} probabilmente non esiste più (o non è visibile con ?as=). Usa /debugevents e aggiorna WEEZTIX_EVENT_GUID.`
+    : 'Could not auto-detect ticket capacities from API (endpoint/fields differ). Use /ticket_raw + /capacities_debug.';
 }
 
 async function ensureCapacitiesFresh() {
@@ -1032,19 +1054,18 @@ async function handleTicketRaw(chatId) {
   ];
   for (const { label, guid } of events) {
     try {
-      const r = await weeztixGet(`/event/${guid}/ticket${qs}`, { timeout: 25000, companyScoped: true });
-      const arr = extractTicketArray(r.data) || [];
-      if (arr.length) {
+      const dbg = [];
+      const { arr, path } = await fetchEventTickets(guid, dbg);
+      if (arr && arr.length) {
         const lines = arr.map(t => {
           const id = extractTicketId(t);
           const price = typeof t.min_price === 'number' ? `€${(t.min_price / 100).toFixed(2)}` : 'n/d';
           const status = ticketStatusSummary(t) || 'status=n/d';
           return `• ${t.name || '?'} | ${id || '?'} | stock=${t.available_stock ?? 'n/d'} | price=${price} | ${status}`;
         }).join('\n');
-        await tgSend(chatId, `🧾 TICKET LIST – ${label} (${arr.length} types)\n\n${lines}`);
+        await tgSend(chatId, `🧾 TICKET LIST – ${label} (${arr.length} types)\nvia ${path}\n\n${lines}`);
       } else {
-        const preview = JSON.stringify(r.data, null, 2).slice(0, 3500);
-        await tgSend(chatId, `🧾 TICKET RAW – ${label} (no array found)\n\n${preview}`);
+        await tgSendLong(chatId, `🧾 TICKET RAW – ${label}: nessuna lista ticket trovata\n\n${JSON.stringify(dbg, null, 2).slice(0, 3500)}\n\nSe sono tutti 404, controlla il GUID con /debugevents.`);
       }
     } catch (e) {
       const detail = e?.response?.data ? JSON.stringify(e.response.data).slice(0, 1200) : (e?.message || String(e));
